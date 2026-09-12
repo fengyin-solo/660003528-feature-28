@@ -31,6 +31,14 @@ export interface ParsedQuery {
   estimatedCost: number
 }
 
+export interface AnalysisRecord {
+  id: number
+  sql: string
+  parsed: ParsedQuery
+  plan: QueryPlan
+  createdAt: number
+}
+
 const SCHEMA: SQLTable[] = [
   { name: 'users', rowCount: 50000, columns: [
     { name: 'id', type: 'INT', pk: true }, { name: 'username', type: 'VARCHAR(50)' },
@@ -57,12 +65,12 @@ function parseSQL(sql: string): ParsedQuery {
   const up = sql.toUpperCase().trim()
   const type = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE'].find(t => up.startsWith(t)) as ParsedQuery['type'] || 'UNKNOWN'
   const tables = Array.from(sql.matchAll(/(?:FROM|JOIN|INTO|UPDATE)\s+([a-zA-Z_]\w*)/gi)).map(m => m[1].toLowerCase())
-  const columns = type === 'SELECT' ? Array.from(sql.matchAll(/SELECT\s+([\s\S]*?)\s+FROM/i)[0]?.[1]?.split(',').map(s => s.trim()) || []) : []
+  const columns = type === 'SELECT' ? sql.match(/SELECT\s+([\s\S]*?)\s+FROM/i)?.[1]?.split(',').map(s => s.trim()) || [] : []
   const joins = Array.from(sql.matchAll(/(LEFT|RIGHT|INNER|OUTER|CROSS|FULL)?\s*JOIN\s+([a-zA-Z_]\w*)\s+ON\s+([^JOIN|WHERE|GROUP|ORDER|LIMIT]+)/gi)).map(m => ({ type: (m[1] || 'INNER').trim(), table: m[2], condition: m[3].trim() }))
   const whereMatch = sql.match(/WHERE\s+([\s\S]*?)(?:GROUP|ORDER|LIMIT|$)/i)
   const whereConditions = whereMatch ? whereMatch[1].split(/\s+AND\s+|\s+OR\s+/i).map(s => s.trim()).filter(Boolean) : []
-  const orderBy = Array.from(sql.matchAll(/ORDER\s+BY\s+([\s\S]*?)(?:LIMIT|$)/i)[0]?.[1]?.split(',').map(s => s.trim()) || [])
-  const groupBy = Array.from(sql.matchAll(/GROUP\s+BY\s+([\s\S]*?)(?:HAVING|ORDER|LIMIT|$)/i)[0]?.[1]?.split(',').map(s => s.trim()) || [])
+  const orderBy = sql.match(/ORDER\s+BY\s+([\s\S]*?)(?:LIMIT|$)/i)?.[1]?.split(',').map(s => s.trim()) || []
+  const groupBy = sql.match(/GROUP\s+BY\s+([\s\S]*?)(?:HAVING|ORDER|LIMIT|$)/i)?.[1]?.split(',').map(s => s.trim()) || []
   const limitMatch = sql.match(/LIMIT\s+(\d+)/i)
   const limit = limitMatch ? parseInt(limitMatch[1]) : undefined
 
@@ -73,7 +81,7 @@ function parseSQL(sql: string): ParsedQuery {
   if (joins.length > 3) suggestions.push('连接表过多（>3），考虑分解查询')
   if (!whereConditions.length && type === 'SELECT') suggestions.push('无 WHERE 条件，将扫描全表')
   if (sql.includes('SELECT *')) suggestions.push('避免 SELECT *，明确指定列名')
-  if (sql.toUpperCase().includes('LIKE '%')) suggestions.push('前缀通配符 LIKE '%...' 无法使用索引')
+  if (sql.toUpperCase().includes("LIKE '%")) suggestions.push("前缀通配符 LIKE '%...' 无法使用索引")
   if (!limit && type === 'SELECT') suggestions.push('建议添加 LIMIT 限制结果集大小')
 
   return { type, tables, columns, joins, whereConditions, orderBy, groupBy, limit, complexity, suggestions, estimatedCost: Math.round(estimatedCost) }
@@ -94,25 +102,25 @@ function buildPlan(parsed: ParsedQuery): QueryPlan {
 }
 
 export const SQL_TEMPLATES = [
-  { name: '基础查询', sql: 'SELECT id, username, email
+  { name: '基础查询', sql: `SELECT id, username, email
 FROM users
 WHERE status = 'active'
-LIMIT 100;' },
-  { name: '多表JOIN', sql: 'SELECT u.username, o.id AS order_id, p.name AS product, o.amount
+LIMIT 100;` },
+  { name: '多表JOIN', sql: `SELECT u.username, o.id AS order_id, p.name AS product, o.amount
 FROM users u
 INNER JOIN orders o ON u.id = o.user_id
 INNER JOIN products p ON o.product_id = p.id
 WHERE o.status = 'completed'
 ORDER BY o.created_at DESC
-LIMIT 50;' },
-  { name: '聚合分析', sql: 'SELECT c.name AS category, COUNT(o.id) AS order_count, SUM(o.amount) AS revenue, AVG(o.amount) AS avg_amount
+LIMIT 50;` },
+  { name: '聚合分析', sql: `SELECT c.name AS category, COUNT(o.id) AS order_count, SUM(o.amount) AS revenue, AVG(o.amount) AS avg_amount
 FROM categories c
 LEFT JOIN products p ON c.id = p.category_id
 LEFT JOIN orders o ON p.id = o.product_id
 GROUP BY c.id, c.name
 HAVING COUNT(o.id) > 10
-ORDER BY revenue DESC;' },
-  { name: '子查询', sql: 'SELECT username, email
+ORDER BY revenue DESC;` },
+  { name: '子查询', sql: `SELECT username, email
 FROM users
 WHERE id IN (
   SELECT DISTINCT user_id
@@ -120,23 +128,71 @@ WHERE id IN (
   WHERE amount > 1000
   AND created_at >= '2024-01-01'
 )
-ORDER BY username;' },
-  { name: '全表扫描', sql: 'SELECT *
+ORDER BY username;` },
+  { name: '全表扫描', sql: `SELECT *
 FROM orders
-WHERE YEAR(created_at) = 2024;' },
+WHERE YEAR(created_at) = 2024;` },
 ]
 
 export const SCHEMA_TABLES = SCHEMA
 
+const MAX_HISTORY = 10
+
 export const useSQLStore = defineStore('sql', () => {
   const sql = ref(SQL_TEMPLATES[0].sql)
-  const parsed = ref<ParsedQuery | null>(null)
-  const plan = ref<QueryPlan | null>(null)
+  const history = ref<AnalysisRecord[]>([])
+  const activeId = ref<number | null>(null)
   const activeSchema = ref<SQLTable | null>(null)
+  let nextId = 1
+
+  // 当前查看的记录；parsed / plan 由它派生，切换记录时互不覆盖
+  const activeRecord = computed(() => history.value.find(r => r.id === activeId.value) ?? null)
+  const parsed = computed(() => activeRecord.value?.parsed ?? null)
+  const plan = computed(() => activeRecord.value?.plan ?? null)
 
   function analyze() {
-    parsed.value = parseSQL(sql.value)
-    plan.value = buildPlan(parsed.value)
+    const parsedQuery = parseSQL(sql.value)
+    const queryPlan = buildPlan(parsedQuery)
+    // 相同 SQL 不重复记录：刷新已有记录并移到最前
+    const existing = history.value.findIndex(r => r.sql === sql.value)
+    if (existing !== -1) {
+      const [record] = history.value.splice(existing, 1)
+      record.parsed = parsedQuery
+      record.plan = queryPlan
+      record.createdAt = Date.now()
+      history.value.unshift(record)
+      activeId.value = record.id
+      return
+    }
+    const record: AnalysisRecord = { id: nextId++, sql: sql.value, parsed: parsedQuery, plan: queryPlan, createdAt: Date.now() }
+    history.value.unshift(record)
+    if (history.value.length > MAX_HISTORY) history.value.length = MAX_HISTORY
+    activeId.value = record.id
+  }
+
+  function selectRecord(id: number) {
+    if (history.value.some(r => r.id === id)) activeId.value = id
+  }
+
+  function removeRecord(id: number) {
+    const index = history.value.findIndex(r => r.id === id)
+    if (index === -1) return
+    history.value.splice(index, 1)
+    if (activeId.value === id) {
+      activeId.value = history.value[Math.min(index, history.value.length - 1)]?.id ?? null
+    }
+  }
+
+  function clearHistory() {
+    history.value = []
+    activeId.value = null
+  }
+
+  function loadRecord(id: number) {
+    const record = history.value.find(r => r.id === id)
+    if (!record) return
+    sql.value = record.sql
+    activeId.value = id
   }
 
   const complexityLabel = computed(() => {
@@ -147,5 +203,5 @@ export const useSQLStore = defineStore('sql', () => {
     return { label: '非常复杂', color: 'text-red-400' }
   })
 
-  return { sql, parsed, plan, activeSchema, complexityLabel, analyze }
+  return { sql, parsed, plan, activeSchema, complexityLabel, history, activeId, activeRecord, analyze, selectRecord, removeRecord, clearHistory, loadRecord }
 })

@@ -39,6 +39,24 @@
         </div>
       </div>
       <div class="lg:w-3/5 space-y-4">
+        <div v-if="store.history.length" class="bg-slate-800 rounded-lg p-4 border border-slate-700">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm font-bold text-slate-400">分析历史（{{ store.history.length }}/10）</h3>
+            <button @click="store.clearHistory" class="text-xs text-slate-500 hover:text-red-400 transition-colors">清空</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <div v-for="r in store.history" :key="r.id" @click="store.selectRecord(r.id)" :title="r.sql"
+              :class="['flex items-center gap-2 rounded border px-2 py-1 text-xs cursor-pointer transition-all',
+                store.activeId === r.id ? 'border-cyan-500 bg-cyan-900/20 text-cyan-300' : 'border-slate-700 text-slate-400 hover:border-slate-500']">
+              <span class="font-bold">#{{ r.id }}</span>
+              <span :class="store.activeId === r.id ? 'text-cyan-400' : 'text-slate-500'">{{ r.parsed.type }}</span>
+              <span class="max-w-32 truncate">{{ r.parsed.tables.join(', ') || '—' }}</span>
+              <span class="text-slate-600">{{ formatTime(r.createdAt) }}</span>
+              <button @click.stop="store.loadRecord(r.id)" class="text-slate-500 hover:text-cyan-400" title="载入到编辑器">↩</button>
+              <button @click.stop="store.removeRecord(r.id)" class="text-slate-600 hover:text-red-400" title="删除该记录">×</button>
+            </div>
+          </div>
+        </div>
         <div v-if="store.parsed" class="bg-slate-800 rounded-lg p-4 border border-slate-700">
           <h3 class="text-sm font-bold text-slate-400 mb-3">查询解析结果</h3>
           <div class="grid grid-cols-4 gap-3 text-sm mb-4">
@@ -78,6 +96,10 @@ import { useSQLStore, SQL_TEMPLATES, SCHEMA_TABLES } from './store/sql'
 
 const store = useSQLStore()
 const erCanvasRef = ref<HTMLCanvasElement | null>(null)
+
+function formatTime(ts: number) {
+  return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false })
+}
 
 const PlanNode = defineComponent({
   props: { node: Object, depth: Number },
